@@ -1,0 +1,752 @@
+     1                                  org 100h
+     2                                  cpu 8086
+     3                                  
+     4                                  COLS       equ 80
+     5                                  ROWS       equ 50
+     6                                  RED        equ 0xf000
+     7                                  GREEN      equ 0x3c00
+     8                                  BLUE       equ 0xf400
+     9                                  
+    10                                  POINTS     equ 12
+    11                                  LINK_DIST  equ 4
+    12                                  FP_SHIFT   equ 4
+    13                                  FP_ONE     equ 1 << FP_SHIFT
+    14                                  LINK_DIST_FP equ LINK_DIST << FP_SHIFT
+    15                                  PIN_STEP   equ 4
+    16                                  CONSTRAINT_STEP equ 4
+    17                                  COLS_FP    equ COLS << FP_SHIFT
+    18                                  ROWS_FP    equ ROWS << FP_SHIFT
+    19                                  ITERATIONS equ 4
+    20                                  START_ROW  equ 4
+    21                                  START_COL  equ 18
+    22                                  PIN_START_ROW equ 3
+    23                                  PRE_FRAMES equ 192
+    24                                  DELAY      equ 0x800
+    25                                  CHAIN2_FRAME equ 64
+    26                                  CHAIN3_FRAME equ 128
+    27                                  CHAIN2_ROW   equ 8
+    28                                  CHAIN3_ROW   equ 16
+    29                                  PIN_MIN_ROW  equ 2
+    30                                  PIN_MAX_ROW  equ ROWS - 4
+    31                                  PIN_MIN_COL  equ 8
+    32                                  PIN_MAX_COL  equ COLS - 9
+    33                                  
+    34                                  setup:
+    35 00000000 0E                          push cs
+    36 00000001 1F                          pop ds
+    37                                  
+    38 00000002 E83202                      call clear_all_planes
+    39 00000005 E8DC01                      call init_chain
+    40 00000008 E8FE01                      call copy_screen_positions
+    41 0000000B B8003C                      mov ax, GREEN
+    42 0000000E 8EC0                        mov es, ax
+    43 00000010 C706[0506]FFFF              mov word [draw_word], 0xffff
+    44 00000016 E86304                      call draw_screen_chain
+    45                                  
+    46 00000019 E83B00                      call prerender_frames
+    47 0000001C E81802                      call clear_all_planes
+    48                                  
+    49 0000001F C606[F605]00                mov byte [play_frame], 0
+    50 00000024 C706[0506]FFFF              mov word [draw_word], 0xffff
+    51 0000002A E8C400                      call draw_all_chains
+    52                                  
+    53                                  main_loop:
+    54 0000002D E85200                      call set_next_frame
+    55 00000030 E81201                      call update_all_chains
+    56 00000033 A0[F705]                    mov al, [next_frame]
+    57 00000036 A2[F605]                    mov [play_frame], al
+    58 00000039 E81402                      call frame_delay
+    59 0000003C EBEF                        jmp main_loop
+    60                                  
+    61                                  simulate_frame:
+    62 0000003E E81502                      call move_pin
+    63 00000041 E8EF02                      call verlet_step
+    64                                  
+    65 00000044 B104                        mov cl, ITERATIONS
+    66                                  .solve_again:
+    67 00000046 51                          push cx
+    68 00000047 E8D602                      call pin_first
+    69 0000004A E87F03                      call solve_links
+    70 0000004D E81A03                      call keep_inside_screen
+    71 00000050 59                          pop cx
+    72 00000051 E2F3                        loop .solve_again
+    73                                  
+    74 00000053 E8CA02                      call pin_first
+    75 00000056 C3                          ret
+    76                                  
+    77                                  prerender_frames:
+    78 00000057 C606[F505]00                mov byte [render_frame], 0
+    79                                  .next:
+    80 0000005C E8DFFF                      call simulate_frame
+    81 0000005F A0[F505]                    mov al, [render_frame]
+    82 00000062 E83500                      call store_frame_positions
+    83 00000065 FE06[F505]                  inc byte [render_frame]
+    84 00000069 803E[F505]C0                cmp byte [render_frame], PRE_FRAMES
+    85 0000006E 72EC                        jb .next
+    86 00000070 C3                          ret
+    87                                  
+    88                                  advance_play_frame:
+    89 00000071 FE06[F605]                  inc byte [play_frame]
+    90 00000075 803E[F605]C0                cmp byte [play_frame], PRE_FRAMES
+    91 0000007A 7205                        jb .done
+    92 0000007C C606[F605]00                mov byte [play_frame], 0
+    93                                  .done:
+    94 00000081 C3                          ret
+    95                                  
+    96                                  set_next_frame:
+    97 00000082 A0[F605]                    mov al, [play_frame]
+    98 00000085 FEC0                        inc al
+    99 00000087 3CC0                        cmp al, PRE_FRAMES
+   100 00000089 7202                        jb .done
+   101 0000008B 30C0                        xor al, al
+   102                                  .done:
+   103 0000008D A2[F705]                    mov [next_frame], al
+   104 00000090 C3                          ret
+   105                                  
+   106                                  set_frame_offset:
+   107 00000091 BB0C00                      mov bx, POINTS
+   108 00000094 F7E3                        mul bx
+   109 00000096 A3[F805]                    mov [frame_offset], ax
+   110 00000099 C3                          ret
+   111                                  
+   112                                  store_frame_positions:
+   113 0000009A 30E4                        xor ah, ah
+   114 0000009C E8F2FF                      call set_frame_offset
+   115 0000009F 8B1E[F805]                  mov bx, [frame_offset]
+   116 000000A3 31F6                        xor si, si
+   117 000000A5 31FF                        xor di, di
+   118                                  .next:
+   119 000000A7 B104                        mov cl, FP_SHIFT
+   120 000000A9 8B84[0806]                  mov ax, [rows + si]
+   121 000000AD D3E8                        shr ax, cl
+   122 000000AF 8881[9C06]                  mov [frame_rows + bx + di], al
+   123 000000B3 8B84[2006]                  mov ax, [cols + si]
+   124 000000B7 D3E8                        shr ax, cl
+   125 000000B9 8881[9C0F]                  mov [frame_cols + bx + di], al
+   126 000000BD 83C602                      add si, 2
+   127 000000C0 47                          inc di
+   128 000000C1 83FF0C                      cmp di, POINTS
+   129 000000C4 72E1                        jb .next
+   130 000000C6 C3                          ret
+   131                                  
+   132                                  load_frame_positions:
+   133 000000C7 E8C7FF                      call set_frame_offset
+   134 000000CA 8B1E[F805]                  mov bx, [frame_offset]
+   135 000000CE 31FF                        xor di, di
+   136                                  .next:
+   137 000000D0 8A81[9C06]                  mov al, [frame_rows + bx + di]
+   138 000000D4 0206[FA05]                  add al, [row_offset]
+   139 000000D8 3C32                        cmp al, ROWS
+   140 000000DA 7202                        jb .row_ok
+   141 000000DC B031                        mov al, ROWS - 1
+   142                                  .row_ok:
+   143 000000DE 8885[6806]                  mov [screen_rows + di], al
+   144 000000E2 8A81[9C0F]                  mov al, [frame_cols + bx + di]
+   145 000000E6 8885[7406]                  mov [screen_cols + di], al
+   146 000000EA 47                          inc di
+   147 000000EB 83FF0C                      cmp di, POINTS
+   148 000000EE 72E0                        jb .next
+   149 000000F0 C3                          ret
+   150                                  
+   151                                  draw_all_chains:
+   152 000000F1 B800F0                      mov ax, RED
+   153 000000F4 8EC0                        mov es, ax
+   154 000000F6 C606[FA05]00                mov byte [row_offset], 0
+   155 000000FB A0[F605]                    mov al, [play_frame]
+   156 000000FE 30E4                        xor ah, ah
+   157 00000100 E83B00                      call draw_buffered_chain
+   158                                  
+   159 00000103 B8003C                      mov ax, GREEN
+   160 00000106 8EC0                        mov es, ax
+   161 00000108 C606[FA05]08                mov byte [row_offset], CHAIN2_ROW
+   162 0000010D A0[F605]                    mov al, [play_frame]
+   163 00000110 30E4                        xor ah, ah
+   164 00000112 83C040                      add ax, CHAIN2_FRAME
+   165 00000115 3DC000                      cmp ax, PRE_FRAMES
+   166 00000118 7203                        jb .green_frame_ok
+   167 0000011A 2DC000                      sub ax, PRE_FRAMES
+   168                                  .green_frame_ok:
+   169 0000011D E81E00                      call draw_buffered_chain
+   170                                  
+   171 00000120 B800F4                      mov ax, BLUE
+   172 00000123 8EC0                        mov es, ax
+   173 00000125 C606[FA05]10                mov byte [row_offset], CHAIN3_ROW
+   174 0000012A A0[F605]                    mov al, [play_frame]
+   175 0000012D 30E4                        xor ah, ah
+   176 0000012F 058000                      add ax, CHAIN3_FRAME
+   177 00000132 3DC000                      cmp ax, PRE_FRAMES
+   178 00000135 7203                        jb .blue_frame_ok
+   179 00000137 2DC000                      sub ax, PRE_FRAMES
+   180                                  .blue_frame_ok:
+   181 0000013A E80100                      call draw_buffered_chain
+   182 0000013D C3                          ret
+   183                                  
+   184                                  draw_buffered_chain:
+   185 0000013E E886FF                      call load_frame_positions
+   186 00000141 E83803                      call draw_screen_chain
+   187 00000144 C3                          ret
+   188                                  
+   189                                  update_all_chains:
+   190 00000145 B800F0                      mov ax, RED
+   191 00000148 8EC0                        mov es, ax
+   192 0000014A C606[FA05]00                mov byte [row_offset], 0
+   193 0000014F A0[F605]                    mov al, [play_frame]
+   194 00000152 30E4                        xor ah, ah
+   195 00000154 C706[0506]0000              mov word [draw_word], 0x0000
+   196 0000015A E8E1FF                      call draw_buffered_chain
+   197 0000015D A0[F705]                    mov al, [next_frame]
+   198 00000160 30E4                        xor ah, ah
+   199 00000162 C706[0506]FFFF              mov word [draw_word], 0xffff
+   200 00000168 E8D3FF                      call draw_buffered_chain
+   201                                  
+   202 0000016B B800F4                      mov ax, BLUE
+   203 0000016E 8EC0                        mov es, ax
+   204 00000170 C606[FA05]10                mov byte [row_offset], CHAIN3_ROW
+   205 00000175 A0[F605]                    mov al, [play_frame]
+   206 00000178 30E4                        xor ah, ah
+   207 0000017A 058000                      add ax, CHAIN3_FRAME
+   208 0000017D 3DC000                      cmp ax, PRE_FRAMES
+   209 00000180 7203                        jb .blue_old_ok
+   210 00000182 2DC000                      sub ax, PRE_FRAMES
+   211                                  .blue_old_ok:
+   212 00000185 C706[0506]0000              mov word [draw_word], 0x0000
+   213 0000018B E8B0FF                      call draw_buffered_chain
+   214 0000018E A0[F705]                    mov al, [next_frame]
+   215 00000191 30E4                        xor ah, ah
+   216 00000193 058000                      add ax, CHAIN3_FRAME
+   217 00000196 3DC000                      cmp ax, PRE_FRAMES
+   218 00000199 7203                        jb .blue_new_ok
+   219 0000019B 2DC000                      sub ax, PRE_FRAMES
+   220                                  .blue_new_ok:
+   221 0000019E C706[0506]FFFF              mov word [draw_word], 0xffff
+   222 000001A4 E897FF                      call draw_buffered_chain
+   223                                  
+   224 000001A7 B8003C                      mov ax, GREEN
+   225 000001AA 8EC0                        mov es, ax
+   226 000001AC C606[FA05]08                mov byte [row_offset], CHAIN2_ROW
+   227 000001B1 A0[F605]                    mov al, [play_frame]
+   228 000001B4 30E4                        xor ah, ah
+   229 000001B6 83C040                      add ax, CHAIN2_FRAME
+   230 000001B9 3DC000                      cmp ax, PRE_FRAMES
+   231 000001BC 7203                        jb .green_old_ok
+   232 000001BE 2DC000                      sub ax, PRE_FRAMES
+   233                                  .green_old_ok:
+   234 000001C1 C706[0506]0000              mov word [draw_word], 0x0000
+   235 000001C7 E874FF                      call draw_buffered_chain
+   236 000001CA A0[F705]                    mov al, [next_frame]
+   237 000001CD 30E4                        xor ah, ah
+   238 000001CF 83C040                      add ax, CHAIN2_FRAME
+   239 000001D2 3DC000                      cmp ax, PRE_FRAMES
+   240 000001D5 7203                        jb .green_new_ok
+   241 000001D7 2DC000                      sub ax, PRE_FRAMES
+   242                                  .green_new_ok:
+   243 000001DA C706[0506]FFFF              mov word [draw_word], 0xffff
+   244 000001E0 E85BFF                      call draw_buffered_chain
+   245 000001E3 C3                          ret
+   246                                  
+   247                                  ; Initialize a horizontal chain.
+   248                                  ; rows/cols hold current positions; old_rows/old_cols hold previous positions.
+   249                                  init_chain:
+   250 000001E4 31F6                        xor si, si
+   251 000001E6 B82001                      mov ax, START_COL << FP_SHIFT
+   252                                  .next:
+   253 000001E9 C784[0806]4000              mov word [rows + si], START_ROW << FP_SHIFT
+   254 000001EF C784[3806]4000              mov word [old_rows + si], START_ROW << FP_SHIFT
+   255 000001F5 8984[2006]                  mov [cols + si], ax
+   256 000001F9 8984[5006]                  mov [old_cols + si], ax
+   257 000001FD 83C040                      add ax, LINK_DIST_FP
+   258 00000200 83C602                      add si, 2
+   259 00000203 83FE18                      cmp si, POINTS * 2
+   260 00000206 72E1                        jb .next
+   261 00000208 C3                          ret
+   262                                  
+   263                                  copy_screen_positions:
+   264 00000209 31F6                        xor si, si
+   265 0000020B 31FF                        xor di, di
+   266                                  .next:
+   267 0000020D B104                        mov cl, FP_SHIFT
+   268 0000020F 8B84[0806]                  mov ax, [rows + si]
+   269 00000213 D3E8                        shr ax, cl
+   270 00000215 8885[6806]                  mov [screen_rows + di], al
+   271 00000219 8B84[2006]                  mov ax, [cols + si]
+   272 0000021D D3E8                        shr ax, cl
+   273 0000021F 8885[7406]                  mov [screen_cols + di], al
+   274 00000223 83C602                      add si, 2
+   275 00000226 47                          inc di
+   276 00000227 83FF0C                      cmp di, POINTS
+   277 0000022A 72E1                        jb .next
+   278 0000022C C3                          ret
+   279                                  
+   280                                  clear_screen:
+   281 0000022D 31FF                        xor di, di
+   282 0000022F 31C0                        xor ax, ax
+   283 00000231 B9401F                      mov cx, COLS * ROWS * 2    ; 80*50 cells, 2 words per cell
+   284 00000234 F3AB                        rep stosw
+   285 00000236 C3                          ret
+   286                                  
+   287                                  clear_all_planes:
+   288 00000237 B800F0                      mov ax, RED
+   289 0000023A 8EC0                        mov es, ax
+   290 0000023C E8EEFF                      call clear_screen
+   291 0000023F B8003C                      mov ax, GREEN
+   292 00000242 8EC0                        mov es, ax
+   293 00000244 E8E6FF                      call clear_screen
+   294 00000247 B800F4                      mov ax, BLUE
+   295 0000024A 8EC0                        mov es, ax
+   296 0000024C E8DEFF                      call clear_screen
+   297 0000024F C3                          ret
+   298                                  
+   299                                  frame_delay:
+   300                                  %if DELAY
+   301 00000250 B90008                      mov cx, DELAY
+   302                                  .wait:
+   303 00000253 E2FE                        loop .wait
+   304                                  %endif
+   305 00000255 C3                          ret
+   306                                  
+   307                                  ; Move the pinned endpoint with a cheap bounded random walk.
+   308                                  move_pin:
+   309 00000256 E8B500                      call next_random
+   310 00000259 88C3                        mov bl, al
+   311 0000025B 80E307                      and bl, 7
+   312 0000025E B90200                      mov cx, 2
+   313 00000261 A808                        test al, 8
+   314 00000263 7403                        jz .step_ready
+   315 00000265 B90400                      mov cx, 4
+   316                                  .step_ready:
+   317 00000268 80FB04                      cmp bl, 4
+   318 0000026B 7220                        jb .axis_move
+   319                                  
+   320 0000026D F6C301                      test bl, 1
+   321 00000270 7406                        jz .row_up
+   322 00000272 010E[FF05]                  add word [pin_vrow], cx
+   323 00000276 EB04                        jmp .row_done
+   324                                  .row_up:
+   325 00000278 290E[FF05]                  sub word [pin_vrow], cx
+   326                                  .row_done:
+   327 0000027C F6C302                      test bl, 2
+   328 0000027F 7406                        jz .col_left
+   329 00000281 010E[0106]                  add word [pin_vcol], cx
+   330 00000285 EB2B                        jmp .move
+   331                                  .col_left:
+   332 00000287 290E[0106]                  sub word [pin_vcol], cx
+   333 0000028B EB25                        jmp .move
+   334                                  
+   335                                  .axis_move:
+   336 0000028D 80FB00                      cmp bl, 0
+   337 00000290 7410                        je .row_up2
+   338 00000292 80FB01                      cmp bl, 1
+   339 00000295 7411                        je .row_down2
+   340 00000297 80FB02                      cmp bl, 2
+   341 0000029A 7412                        je .col_left2
+   342 0000029C 010E[0106]                  add word [pin_vcol], cx
+   343 000002A0 EB10                        jmp .move
+   344                                  
+   345                                  .row_up2:
+   346 000002A2 290E[FF05]                  sub word [pin_vrow], cx
+   347 000002A6 EB0A                        jmp .move
+   348                                  .row_down2:
+   349 000002A8 010E[FF05]                  add word [pin_vrow], cx
+   350 000002AC EB04                        jmp .move
+   351                                  .col_left2:
+   352 000002AE 290E[0106]                  sub word [pin_vcol], cx
+   353                                  
+   354                                  .move:
+   355 000002B2 A1[FB05]                    mov ax, [pin_row]
+   356 000002B5 0306[FF05]                  add ax, [pin_vrow]
+   357 000002B9 A3[FB05]                    mov [pin_row], ax
+   358 000002BC A1[FD05]                    mov ax, [pin_col]
+   359 000002BF 0306[0106]                  add ax, [pin_vcol]
+   360 000002C3 A3[FD05]                    mov [pin_col], ax
+   361                                  
+   362 000002C6 833E[FB05]20                cmp word [pin_row], PIN_MIN_ROW << FP_SHIFT
+   363 000002CB 7D0A                        jge .row_min_ok
+   364 000002CD C706[FB05]2000              mov word [pin_row], PIN_MIN_ROW << FP_SHIFT
+   365 000002D3 F71E[FF05]                  neg word [pin_vrow]
+   366                                  .row_min_ok:
+   367 000002D7 813E[FB05]E002              cmp word [pin_row], PIN_MAX_ROW << FP_SHIFT
+   368 000002DD 7E0A                        jle .row_max_ok
+   369 000002DF C706[FB05]E002              mov word [pin_row], PIN_MAX_ROW << FP_SHIFT
+   370 000002E5 F71E[FF05]                  neg word [pin_vrow]
+   371                                  .row_max_ok:
+   372 000002E9 813E[FD05]8000              cmp word [pin_col], PIN_MIN_COL << FP_SHIFT
+   373 000002EF 7D0A                        jge .col_min_ok
+   374 000002F1 C706[FD05]8000              mov word [pin_col], PIN_MIN_COL << FP_SHIFT
+   375 000002F7 F71E[0106]                  neg word [pin_vcol]
+   376                                  .col_min_ok:
+   377 000002FB 813E[FD05]7004              cmp word [pin_col], PIN_MAX_COL << FP_SHIFT
+   378 00000301 7E0A                        jle .done
+   379 00000303 C706[FD05]7004              mov word [pin_col], PIN_MAX_COL << FP_SHIFT
+   380 00000309 F71E[0106]                  neg word [pin_vcol]
+   381                                  .done:
+   382 0000030D C3                          ret
+   383                                  
+   384                                  ; Lightweight 16-bit LCG, return mixed byte in AL.
+   385                                  next_random:
+   386 0000030E A1[0306]                    mov ax, [rng_state]
+   387 00000311 89C3                        mov bx, ax
+   388 00000313 D1E0                        shl ax, 1
+   389 00000315 01D8                        add ax, bx
+   390 00000317 054131                      add ax, 0x3141
+   391 0000031A A3[0306]                    mov [rng_state], ax
+   392 0000031D 88E0                        mov al, ah
+   393 0000031F C3                          ret
+   394                                  
+   395                                  ; Pin point 0.
+   396                                  pin_first:
+   397 00000320 A1[FB05]                    mov ax, [pin_row]
+   398 00000323 A3[0806]                    mov [rows], ax
+   399 00000326 A3[3806]                    mov [old_rows], ax
+   400 00000329 A1[FD05]                    mov ax, [pin_col]
+   401 0000032C A3[2006]                    mov [cols], ax
+   402 0000032F A3[5006]                    mov [old_cols], ax
+   403 00000332 C3                          ret
+   404                                  
+   405                                  ; Verlet step for points 1..POINTS-1.
+   406                                  ; new = current + (current - old) + gravity(row only)
+   407                                  verlet_step:
+   408 00000333 BE0200                      mov si, 2
+   409                                  .next:
+   410 00000336 8B84[0806]                  mov ax, [rows + si]
+   411 0000033A 89C3                        mov bx, ax
+   412 0000033C 2B84[3806]                  sub ax, [old_rows + si]    ; row velocity
+   413 00000340 899C[3806]                  mov [old_rows + si], bx
+   414 00000344 01D8                        add ax, bx
+   415 00000346 83C010                      add ax, FP_ONE             ; gravity
+   416 00000349 8984[0806]                  mov [rows + si], ax
+   417                                  
+   418 0000034D 8B84[2006]                  mov ax, [cols + si]
+   419 00000351 89C3                        mov bx, ax
+   420 00000353 2B84[5006]                  sub ax, [old_cols + si]    ; col velocity
+   421 00000357 899C[5006]                  mov [old_cols + si], bx
+   422 0000035B 01D8                        add ax, bx
+   423 0000035D 8984[2006]                  mov [cols + si], ax
+   424                                  
+   425 00000361 83C602                      add si, 2
+   426 00000364 83FE18                      cmp si, POINTS * 2
+   427 00000367 72CD                        jb .next
+   428 00000369 C3                          ret
+   429                                  
+   430                                  ; Keep all non-pinned points in the visible 80x50 cell grid.
+   431                                  keep_inside_screen:
+   432 0000036A BE0200                      mov si, 2
+   433                                  .next:
+   434 0000036D 83BC[0806]00                cmp word [rows + si], 0
+   435 00000372 7D0E                        jge .row_low_ok
+   436 00000374 C784[0806]0000              mov word [rows + si], 0
+   437 0000037A C784[3806]0000              mov word [old_rows + si], 0
+   438 00000380 EB16                        jmp .col
+   439                                  .row_low_ok:
+   440 00000382 81BC[0806]2003              cmp word [rows + si], ROWS_FP
+   441 00000388 720E                        jb .col
+   442 0000038A C784[0806]1003              mov word [rows + si], (ROWS - 1) << FP_SHIFT
+   443 00000390 8B84[0806]                  mov ax, [rows + si]
+   444 00000394 8984[3806]                  mov [old_rows + si], ax
+   445                                  .col:
+   446 00000398 83BC[2006]00                cmp word [cols + si], 0
+   447 0000039D 7D0E                        jge .col_low_ok
+   448 0000039F C784[2006]0000              mov word [cols + si], 0
+   449 000003A5 C784[5006]0000              mov word [old_cols + si], 0
+   450 000003AB EB16                        jmp .done
+   451                                  .col_low_ok:
+   452 000003AD 81BC[2006]0005              cmp word [cols + si], COLS_FP
+   453 000003B3 720E                        jb .done
+   454 000003B5 C784[2006]F004              mov word [cols + si], (COLS - 1) << FP_SHIFT
+   455 000003BB 8B84[2006]                  mov ax, [cols + si]
+   456 000003BF 8984[5006]                  mov [old_cols + si], ax
+   457                                  .done:
+   458 000003C3 83C602                      add si, 2
+   459 000003C6 83FE18                      cmp si, POINTS * 2
+   460 000003C9 72A2                        jb .next
+   461 000003CB C3                          ret
+   462                                  
+   463                                  ; Constraint pass over adjacent points.
+   464                                  ; Processing uses sqrt(dx*dx + dy*dy). This port uses an octagonal distance
+   465                                  ; approximation, max(abs(dx),abs(dy)) + min(abs(dx),abs(dy))/2, then corrects
+   466                                  ; along the link vector. That avoids the axis/diagonal locking of independent
+   467                                  ; row/col nudges without paying for an integer square root.
+   468                                  solve_links:
+   469 000003CC 31F6                        xor si, si
+   470                                  .next:
+   471 000003CE 8B84[2206]                  mov ax, [cols + si + 2]
+   472 000003D2 2B84[2006]                  sub ax, [cols + si]        ; signed col gap: next - current
+   473 000003D6 A3[8C06]                    mov [link_dx], ax
+   474 000003D9 89C3                        mov bx, ax
+   475 000003DB 83FB00                      cmp bx, 0
+   476 000003DE 7D02                        jge .abs_dx_ready
+   477 000003E0 F7DB                        neg bx
+   478                                  .abs_dx_ready:
+   479 000003E2 891E[9006]                  mov [abs_dx], bx
+   480                                  
+   481 000003E6 8B84[0A06]                  mov ax, [rows + si + 2]
+   482 000003EA 2B84[0806]                  sub ax, [rows + si]        ; signed row gap: next - current
+   483 000003EE A3[8E06]                    mov [link_dy], ax
+   484 000003F1 89C3                        mov bx, ax
+   485 000003F3 83FB00                      cmp bx, 0
+   486 000003F6 7D02                        jge .abs_dy_ready
+   487 000003F8 F7DB                        neg bx
+   488                                  .abs_dy_ready:
+   489 000003FA 891E[9206]                  mov [abs_dy], bx
+   490                                  
+   491 000003FE A1[9006]                    mov ax, [abs_dx]
+   492 00000401 8B1E[9206]                  mov bx, [abs_dy]
+   493 00000405 39D8                        cmp ax, bx
+   494 00000407 7301                        jae .have_max_min
+   495 00000409 93                          xchg ax, bx
+   496                                  .have_max_min:
+   497 0000040A D1EB                        shr bx, 1
+   498 0000040C 01D8                        add ax, bx
+   499 0000040E 83F800                      cmp ax, 0
+   500 00000411 745D                        je .done_link
+   501 00000413 A3[9406]                    mov [link_dist], ax
+   502 00000416 83E840                      sub ax, LINK_DIST_FP
+   503 00000419 A3[9606]                    mov [link_error], ax
+   504                                  
+   505 0000041C F72E[8C06]                  imul word [link_dx]        ; DX:AX = error * dx
+   506 00000420 F73E[9406]                  idiv word [link_dist]
+   507 00000424 A3[9806]                    mov [move_col], ax
+   508                                  
+   509 00000427 A1[9606]                    mov ax, [link_error]
+   510 0000042A F72E[8E06]                  imul word [link_dy]        ; DX:AX = error * dy
+   511 0000042E F73E[9406]                  idiv word [link_dist]
+   512 00000432 A3[9A06]                    mov [move_row], ax
+   513                                  
+   514 00000435 83FE00                      cmp si, 0
+   515 00000438 7428                        je .pinned_parent
+   516                                  
+   517 0000043A A1[9806]                    mov ax, [move_col]
+   518 0000043D D1F8                        sar ax, 1
+   519 0000043F 0184[2006]                  add [cols + si], ax
+   520 00000443 8B1E[9806]                  mov bx, [move_col]
+   521 00000447 29C3                        sub bx, ax
+   522 00000449 299C[2206]                  sub [cols + si + 2], bx
+   523                                  
+   524 0000044D A1[9A06]                    mov ax, [move_row]
+   525 00000450 D1F8                        sar ax, 1
+   526 00000452 0184[0806]                  add [rows + si], ax
+   527 00000456 8B1E[9A06]                  mov bx, [move_row]
+   528 0000045A 29C3                        sub bx, ax
+   529 0000045C 299C[0A06]                  sub [rows + si + 2], bx
+   530 00000460 EB0E                        jmp .done_link
+   531                                  
+   532                                  .pinned_parent:
+   533 00000462 A1[9806]                    mov ax, [move_col]
+   534 00000465 2984[2206]                  sub [cols + si + 2], ax
+   535 00000469 A1[9A06]                    mov ax, [move_row]
+   536 0000046C 2984[0A06]                  sub [rows + si + 2], ax
+   537                                  
+   538                                  .done_link:
+   539 00000470 83C602                      add si, 2
+   540 00000473 83FE16                      cmp si, (POINTS - 1) * 2
+   541 00000476 7303E953FF                  jb .next
+   542 0000047B C3                          ret
+   543                                  
+   544                                  draw_screen_chain:
+   545 0000047C C606[0706]00                mov byte [draw_phase], 0
+   546 00000481 31F6                        xor si, si
+   547                                  .next:
+   548 00000483 8ABC[6806]                  mov bh, [screen_rows + si]
+   549 00000487 8A9C[7406]                  mov bl, [screen_cols + si]
+   550 0000048B 8AB4[6906]                  mov dh, [screen_rows + si + 1]
+   551 0000048F 8A94[7506]                  mov dl, [screen_cols + si + 1]
+   552 00000493 E85A00                      call draw_link
+   553                                  
+   554 00000496 46                          inc si
+   555 00000497 83FE0B                      cmp si, POINTS - 1
+   556 0000049A 72E7                        jb .next
+   557                                  
+   558 0000049C 8A3E[7306]                  mov bh, [screen_rows + POINTS - 1]
+   559 000004A0 8A1E[7F06]                  mov bl, [screen_cols + POINTS - 1]
+   560 000004A4 E8F300                      call draw_point
+   561 000004A7 C3                          ret
+   562                                  
+   563                                  draw_chain:
+   564 000004A8 C606[0706]00                mov byte [draw_phase], 0
+   565 000004AD 31F6                        xor si, si
+   566                                  .next:
+   567 000004AF B104                        mov cl, FP_SHIFT
+   568 000004B1 8B84[0806]                  mov ax, [rows + si]
+   569 000004B5 D3E8                        shr ax, cl
+   570 000004B7 88C7                        mov bh, al
+   571 000004B9 8B84[2006]                  mov ax, [cols + si]
+   572 000004BD D3E8                        shr ax, cl
+   573 000004BF 88C3                        mov bl, al
+   574 000004C1 8B84[0A06]                  mov ax, [rows + si + 2]
+   575 000004C5 D3E8                        shr ax, cl
+   576 000004C7 88C6                        mov dh, al
+   577 000004C9 8B84[2206]                  mov ax, [cols + si + 2]
+   578 000004CD D3E8                        shr ax, cl
+   579 000004CF 88C2                        mov dl, al
+   580 000004D1 E81C00                      call draw_link
+   581                                  
+   582 000004D4 83C602                      add si, 2
+   583 000004D7 83FE16                      cmp si, (POINTS - 1) * 2
+   584 000004DA 72D3                        jb .next
+   585                                  
+   586 000004DC B104                        mov cl, FP_SHIFT
+   587 000004DE A1[1E06]                    mov ax, [rows + (POINTS - 1) * 2]
+   588 000004E1 D3E8                        shr ax, cl
+   589 000004E3 88C7                        mov bh, al
+   590 000004E5 A1[3606]                    mov ax, [cols + (POINTS - 1) * 2]
+   591 000004E8 D3E8                        shr ax, cl
+   592 000004EA 88C3                        mov bl, al
+   593 000004EC E8AB00                      call draw_point
+   594 000004EF C3                          ret
+   595                                  
+   596                                  ; input: BH/BL=start row/col, DH/DL=end row/col
+   597                                  draw_link:
+   598 000004F0 883E[8006]                  mov [line_row], bh
+   599 000004F4 881E[8106]                  mov [line_col], bl
+   600 000004F8 8836[8206]                  mov [line_end_row], dh
+   601 000004FC 8816[8306]                  mov [line_end_col], dl
+   602                                  
+   603 00000500 A0[8306]                    mov al, [line_end_col]
+   604 00000503 2A06[8106]                  sub al, [line_col]
+   605 00000507 98                          cbw
+   606 00000508 C606[8406]01                mov byte [line_sx], 1
+   607 0000050D 83F800                      cmp ax, 0
+   608 00000510 7D07                        jge .dx_ready
+   609 00000512 F7D8                        neg ax
+   610 00000514 C606[8406]FF                mov byte [line_sx], -1
+   611                                  .dx_ready:
+   612 00000519 A3[8606]                    mov [line_dx], ax
+   613                                  
+   614 0000051C A0[8206]                    mov al, [line_end_row]
+   615 0000051F 2A06[8006]                  sub al, [line_row]
+   616 00000523 98                          cbw
+   617 00000524 C606[8506]01                mov byte [line_sy], 1
+   618 00000529 83F800                      cmp ax, 0
+   619 0000052C 7D07                        jge .dy_ready
+   620 0000052E F7D8                        neg ax
+   621 00000530 C606[8506]FF                mov byte [line_sy], -1
+   622                                  .dy_ready:
+   623 00000535 F7D8                        neg ax
+   624 00000537 A3[8806]                    mov [line_dy], ax
+   625                                  
+   626 0000053A 0306[8606]                  add ax, [line_dx]
+   627 0000053E A3[8A06]                    mov [line_err], ax
+   628                                  
+   629                                  .next:
+   630 00000541 8A3E[8006]                  mov bh, [line_row]
+   631 00000545 8A1E[8106]                  mov bl, [line_col]
+   632 00000549 E84E00                      call draw_point
+   633                                  
+   634 0000054C A0[8106]                    mov al, [line_col]
+   635 0000054F 3A06[8306]                  cmp al, [line_end_col]
+   636 00000553 7509                        jne .step
+   637 00000555 A0[8006]                    mov al, [line_row]
+   638 00000558 3A06[8206]                  cmp al, [line_end_row]
+   639 0000055C 743B                        je .done
+   640                                  
+   641                                  .step:
+   642 0000055E A1[8A06]                    mov ax, [line_err]
+   643 00000561 01C0                        add ax, ax                 ; e2 = 2 * err
+   644                                  
+   645 00000563 3B06[8806]                  cmp ax, [line_dy]
+   646 00000567 7C14                        jl .skip_col
+   647 00000569 8B1E[8A06]                  mov bx, [line_err]
+   648 0000056D 031E[8806]                  add bx, [line_dy]
+   649 00000571 891E[8A06]                  mov [line_err], bx
+   650 00000575 8A1E[8406]                  mov bl, [line_sx]
+   651 00000579 001E[8106]                  add [line_col], bl
+   652                                  .skip_col:
+   653 0000057D 3B06[8606]                  cmp ax, [line_dx]
+   654 00000581 7FBE                        jg .next
+   655 00000583 8B1E[8A06]                  mov bx, [line_err]
+   656 00000587 031E[8606]                  add bx, [line_dx]
+   657 0000058B 891E[8A06]                  mov [line_err], bx
+   658 0000058F 8A1E[8506]                  mov bl, [line_sy]
+   659 00000593 001E[8006]                  add [line_row], bl
+   660 00000597 EBA8                        jmp .next
+   661                                  .done:
+   662 00000599 C3                          ret
+   663                                  
+   664                                  ; input: BH=row, BL=col
+   665                                  draw_point:
+   666 0000059A E83F00                      call cell_offset
+   667 0000059D A1[0506]                    mov ax, [draw_word]
+   668 000005A0 83F800                      cmp ax, 0
+   669 000005A3 7434                        je .erase
+   670                                  
+   671 000005A5 A0[0706]                    mov al, [draw_phase]
+   672 000005A8 FE06[0706]                  inc byte [draw_phase]
+   673 000005AC 803E[0706]05                cmp byte [draw_phase], 5
+   674 000005B1 7205                        jb .phase_ready
+   675 000005B3 C606[0706]00                mov byte [draw_phase], 0
+   676                                  .phase_ready:
+   677 000005B8 3C00                        cmp al, 0
+   678 000005BA 7410                        je .full
+   679                                  
+   680 000005BC B80018                      mov ax, 0x1800             ; bytes: 00 18
+   681 000005BF 260905                      or word [es:di], ax
+   682 000005C2 83C702                      add di, 2
+   683 000005C5 B81800                      mov ax, 0x0018             ; bytes: 18 00
+   684 000005C8 260905                      or word [es:di], ax
+   685 000005CB C3                          ret
+   686                                  .full:
+   687 000005CC B8FFFF                      mov ax, 0xffff
+   688 000005CF 260905                      or word [es:di], ax
+   689 000005D2 83C702                      add di, 2
+   690 000005D5 260905                      or word [es:di], ax
+   691 000005D8 C3                          ret
+   692                                  .erase:
+   693 000005D9 AB                          stosw
+   694 000005DA AB                          stosw
+   695 000005DB C3                          ret
+   696                                  
+   697                                  ; input:  BH=row, BL=col
+   698                                  ; output: DI=byte offset in active color plane
+   699                                  cell_offset:
+   700 000005DC 31FF                        xor di, di
+   701                                  
+   702 000005DE 88F8                        mov al, bh
+   703 000005E0 30E4                        xor ah, ah
+   704 000005E2 B94001                      mov cx, COLS * 4           ; 4 bytes per cell, 80 cells per row
+   705 000005E5 F7E1                        mul cx                     ; AX = row * (COLS*4)
+   706 000005E7 89C7                        mov di, ax
+   707                                  
+   708 000005E9 31C0                        xor ax, ax
+   709 000005EB 88D8                        mov al, bl
+   710 000005ED D1E0                        shl ax, 1                  ; col * 2
+   711 000005EF D1E0                        shl ax, 1                  ; col * 4
+   712 000005F1 01C7                        add di, ax
+   713 000005F3 C3                          ret
+   714                                  
+   715 000005F4 00                      frame    db 0
+   716 000005F5 00                      render_frame db 0
+   717 000005F6 00                      play_frame db 0
+   718 000005F7 00                      next_frame db 0
+   719 000005F8 0000                    frame_offset dw 0
+   720 000005FA 00                      row_offset db 0
+   721 000005FB 3000                    pin_row  dw PIN_START_ROW << FP_SHIFT
+   722 000005FD 2001                    pin_col  dw START_COL << FP_SHIFT
+   723 000005FF 0000                    pin_vrow dw 0
+   724 00000601 0000                    pin_vcol dw 0
+   725 00000603 3D4A                    rng_state dw 0x4a3d
+   726 00000605 FFFF                    draw_word dw 0xffff
+   727 00000607 00                      draw_phase db 0
+   728 00000608 0000<rep Ch>            rows     times POINTS dw 0
+   729 00000620 0000<rep Ch>            cols     times POINTS dw 0
+   730 00000638 0000<rep Ch>            old_rows times POINTS dw 0
+   731 00000650 0000<rep Ch>            old_cols times POINTS dw 0
+   732 00000668 00<rep Ch>              screen_rows times POINTS db 0
+   733 00000674 00<rep Ch>              screen_cols times POINTS db 0
+   734 00000680 00                      line_row     db 0
+   735 00000681 00                      line_col     db 0
+   736 00000682 00                      line_end_row db 0
+   737 00000683 00                      line_end_col db 0
+   738 00000684 00                      line_sx      db 0
+   739 00000685 00                      line_sy      db 0
+   740 00000686 0000                    line_dx      dw 0
+   741 00000688 0000                    line_dy      dw 0
+   742 0000068A 0000                    line_err     dw 0
+   743 0000068C 0000                    link_dx      dw 0
+   744 0000068E 0000                    link_dy      dw 0
+   745 00000690 0000                    abs_dx       dw 0
+   746 00000692 0000                    abs_dy       dw 0
+   747 00000694 0000                    link_dist    dw 0
+   748 00000696 0000                    link_error   dw 0
+   749 00000698 0000                    move_col     dw 0
+   750 0000069A 0000                    move_row     dw 0
+   751 0000069C 00<rep 900h>            frame_rows   times PRE_FRAMES * POINTS db 0
+   752 00000F9C 00<rep 900h>            frame_cols   times PRE_FRAMES * POINTS db 0
