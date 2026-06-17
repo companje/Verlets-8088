@@ -1,60 +1,48 @@
 org 100h
 cpu 8086
 
-COLS       equ 80
-ROWS       equ 50
-RED        equ 0xf000
-GREEN      equ 0x3c00
-BLUE       equ 0xf400
+COLS       equ 80              ; visible cell columns
+ROWS       equ 50              ; visible cell rows
+GREEN      equ 0x3c00          ; RGB plane segment for green
 
-POINTS     equ 12
-LINK_DIST  equ 4
-FP_SHIFT   equ 4
-FP_ONE     equ 1 << FP_SHIFT
-LINK_DIST_FP equ LINK_DIST << FP_SHIFT
-PIN_STEP   equ 4
-CONSTRAINT_STEP equ 4
-COLS_FP    equ COLS << FP_SHIFT
-ROWS_FP    equ ROWS << FP_SHIFT
-ITERATIONS equ 4
-START_ROW  equ 4
-START_COL  equ 18
-PIN_START_ROW equ 3
-PRE_FRAMES equ 192
-DELAY      equ 0x800
-CHAIN2_FRAME equ 64
-CHAIN3_FRAME equ 128
-CHAIN2_ROW   equ 8
-CHAIN3_ROW   equ 16
-PIN_MIN_ROW  equ 2
-PIN_MAX_ROW  equ ROWS - 4
-PIN_MIN_COL  equ 8
-PIN_MAX_COL  equ COLS - 9
+POINTS     equ 12              ; chain point count
+LINK_DIST  equ 4               ; rest length in cells
+FP_SHIFT   equ 4               ; fixed-point fractional bits
+FP_ONE     equ 1 << FP_SHIFT   ; 1.0 in fixed-point
+GRAVITY_FP equ 4               ; gravity strength in fixed-point
+LINK_DIST_FP equ LINK_DIST << FP_SHIFT ; rest length in fixed-point
+CONSTRAINT_STEP equ 4          ; constraint correction per pass
+COLS_FP    equ COLS << FP_SHIFT ; screen width in fixed-point
+ROWS_FP    equ ROWS << FP_SHIFT ; screen height in fixed-point
+ITERATIONS equ 4               ; constraint iterations per frame
+START_ROW  equ 1               ; initial chain row
+START_COL  equ 18              ; initial chain start column
+PIN_START_ROW equ 0            ; pinned point row
+PRE_FRAMES equ 150            ; buffered animation frames
+DELAY      equ 0x800           ; playback busy-wait
 
 setup:
     push cs
     pop ds
 
-    call clear_all_planes
+    call clear_green_plane
     call init_chain
+    call warm_up_chain
     call copy_screen_positions
-    mov ax, GREEN
-    mov es, ax
-    mov word [draw_word], 0xffff
-    call draw_screen_chain
 
     call prerender_frames
-    call clear_all_planes
+    call clear_green_plane
 
-    mov byte [play_frame], 0
+    mov word [play_frame], 0
     mov word [draw_word], 0xffff
-    call draw_all_chains
+    xor ax, ax
+    call draw_buffered_chain
 
 main_loop:
     call set_next_frame
-    call update_all_chains
-    mov al, [next_frame]
-    mov [play_frame], al
+    call update_green_chain
+    mov ax, [next_frame]
+    mov [play_frame], ax
     call frame_delay
     jmp main_loop
 
@@ -75,32 +63,32 @@ simulate_frame:
     ret
 
 prerender_frames:
-    mov byte [render_frame], 0
+    mov word [render_frame], 0
 .next:
     call simulate_frame
-    mov al, [render_frame]
+    mov ax, [render_frame]
     call store_frame_positions
-    inc byte [render_frame]
-    cmp byte [render_frame], PRE_FRAMES
+    inc word [render_frame]
+    cmp word [render_frame], PRE_FRAMES
     jb .next
     ret
 
-advance_play_frame:
-    inc byte [play_frame]
-    cmp byte [play_frame], PRE_FRAMES
-    jb .done
-    mov byte [play_frame], 0
-.done:
+warm_up_chain:
+    mov bl, 8
+.next:
+    call simulate_frame
+    dec bl
+    jnz .next
     ret
 
 set_next_frame:
-    mov al, [play_frame]
-    inc al
-    cmp al, PRE_FRAMES
+    mov ax, [play_frame]
+    inc ax
+    cmp ax, PRE_FRAMES
     jb .done
-    xor al, al
+    xor ax, ax
 .done:
-    mov [next_frame], al
+    mov [next_frame], ax
     ret
 
 set_frame_offset:
@@ -110,7 +98,6 @@ set_frame_offset:
     ret
 
 store_frame_positions:
-    xor ah, ah
     call set_frame_offset
     mov bx, [frame_offset]
     xor si, si
@@ -135,11 +122,6 @@ load_frame_positions:
     xor di, di
 .next:
     mov al, [frame_rows + bx + di]
-    add al, [row_offset]
-    cmp al, ROWS
-    jb .row_ok
-    mov al, ROWS - 1
-.row_ok:
     mov [screen_rows + di], al
     mov al, [frame_cols + bx + di]
     mov [screen_cols + di], al
@@ -148,37 +130,32 @@ load_frame_positions:
     jb .next
     ret
 
-draw_all_chains:
-    mov ax, RED
-    mov es, ax
-    mov byte [row_offset], 0
-    mov al, [play_frame]
-    xor ah, ah
-    call draw_buffered_chain
+load_prev_frame_positions:
+    call set_frame_offset
+    mov bx, [frame_offset]
+    xor di, di
+.next:
+    mov al, [frame_rows + bx + di]
+    mov [prev_screen_rows + di], al
+    mov al, [frame_cols + bx + di]
+    mov [prev_screen_cols + di], al
+    inc di
+    cmp di, POINTS
+    jb .next
+    ret
 
-    mov ax, GREEN
-    mov es, ax
-    mov byte [row_offset], CHAIN2_ROW
-    mov al, [play_frame]
-    xor ah, ah
-    add ax, CHAIN2_FRAME
-    cmp ax, PRE_FRAMES
-    jb .green_frame_ok
-    sub ax, PRE_FRAMES
-.green_frame_ok:
-    call draw_buffered_chain
-
-    mov ax, BLUE
-    mov es, ax
-    mov byte [row_offset], CHAIN3_ROW
-    mov al, [play_frame]
-    xor ah, ah
-    add ax, CHAIN3_FRAME
-    cmp ax, PRE_FRAMES
-    jb .blue_frame_ok
-    sub ax, PRE_FRAMES
-.blue_frame_ok:
-    call draw_buffered_chain
+load_next_frame_positions:
+    call set_frame_offset
+    mov bx, [frame_offset]
+    xor di, di
+.next:
+    mov al, [frame_rows + bx + di]
+    mov [next_screen_rows + di], al
+    mov al, [frame_cols + bx + di]
+    mov [next_screen_cols + di], al
+    inc di
+    cmp di, POINTS
+    jb .next
     ret
 
 draw_buffered_chain:
@@ -186,74 +163,59 @@ draw_buffered_chain:
     call draw_screen_chain
     ret
 
-update_all_chains:
-    mov ax, RED
-    mov es, ax
-    mov byte [row_offset], 0
-    mov al, [play_frame]
-    xor ah, ah
-    mov word [draw_word], 0x0000
-    call draw_buffered_chain
-    mov al, [next_frame]
-    xor ah, ah
-    mov word [draw_word], 0xffff
-    call draw_buffered_chain
-
-    mov ax, BLUE
-    mov es, ax
-    mov byte [row_offset], CHAIN3_ROW
-    mov al, [play_frame]
-    xor ah, ah
-    add ax, CHAIN3_FRAME
-    cmp ax, PRE_FRAMES
-    jb .blue_old_ok
-    sub ax, PRE_FRAMES
-.blue_old_ok:
-    mov word [draw_word], 0x0000
-    call draw_buffered_chain
-    mov al, [next_frame]
-    xor ah, ah
-    add ax, CHAIN3_FRAME
-    cmp ax, PRE_FRAMES
-    jb .blue_new_ok
-    sub ax, PRE_FRAMES
-.blue_new_ok:
-    mov word [draw_word], 0xffff
-    call draw_buffered_chain
-
+update_green_chain:
     mov ax, GREEN
     mov es, ax
-    mov byte [row_offset], CHAIN2_ROW
-    mov al, [play_frame]
-    xor ah, ah
-    add ax, CHAIN2_FRAME
-    cmp ax, PRE_FRAMES
-    jb .green_old_ok
-    sub ax, PRE_FRAMES
-.green_old_ok:
-    mov word [draw_word], 0x0000
-    call draw_buffered_chain
-    mov al, [next_frame]
-    xor ah, ah
-    add ax, CHAIN2_FRAME
-    cmp ax, PRE_FRAMES
-    jb .green_new_ok
-    sub ax, PRE_FRAMES
-.green_new_ok:
-    mov word [draw_word], 0xffff
-    call draw_buffered_chain
+    mov ax, [play_frame]
+    call load_prev_frame_positions
+    mov ax, [next_frame]
+    call load_next_frame_positions
+    call draw_transition_chain
     ret
 
-; Initialize a horizontal chain.
+draw_transition_chain:
+    mov byte [draw_phase], 0
+    xor si, si
+.next:
+    mov word [draw_word], 0x0000
+    mov bh, [prev_screen_rows + si]
+    mov bl, [prev_screen_cols + si]
+    mov dh, [prev_screen_rows + si + 1]
+    mov dl, [prev_screen_cols + si + 1]
+    call draw_link
+
+    mov word [draw_word], 0xffff
+    mov bh, [next_screen_rows + si]
+    mov bl, [next_screen_cols + si]
+    mov dh, [next_screen_rows + si + 1]
+    mov dl, [next_screen_cols + si + 1]
+    call draw_link
+
+    inc si
+    cmp si, POINTS - 1
+    jb .next
+
+    mov word [draw_word], 0x0000
+    mov bh, [prev_screen_rows + POINTS - 1]
+    mov bl, [prev_screen_cols + POINTS - 1]
+    call draw_point
+
+    mov word [draw_word], 0xffff
+    mov bh, [next_screen_rows + POINTS - 1]
+    mov bl, [next_screen_cols + POINTS - 1]
+    call draw_point
+    ret
+
+; Initialize a vertical chain.
 ; rows/cols hold current positions; old_rows/old_cols hold previous positions.
 init_chain:
     xor si, si
-    mov ax, START_COL << FP_SHIFT
+    mov ax, START_ROW << FP_SHIFT
 .next:
-    mov word [rows + si], START_ROW << FP_SHIFT
-    mov word [old_rows + si], START_ROW << FP_SHIFT
-    mov [cols + si], ax
-    mov [old_cols + si], ax
+    mov [rows + si], ax
+    mov [old_rows + si], ax
+    mov word [cols + si], START_COL << FP_SHIFT
+    mov word [old_cols + si], START_COL << FP_SHIFT
     add ax, LINK_DIST_FP
     add si, 2
     cmp si, POINTS * 2
@@ -284,14 +246,8 @@ clear_screen:
     rep stosw
     ret
 
-clear_all_planes:
-    mov ax, RED
-    mov es, ax
-    call clear_screen
+clear_green_plane:
     mov ax, GREEN
-    mov es, ax
-    call clear_screen
-    mov ax, BLUE
     mov es, ax
     call clear_screen
     ret
@@ -304,92 +260,26 @@ frame_delay:
 %endif
     ret
 
-; Move the pinned endpoint with a cheap bounded random walk.
+; Move the pinned endpoint in a full-width horizontal triangle wave.
 move_pin:
-    call next_random
-    mov bl, al
-    and bl, 7
-    mov cx, 2
-    test al, 8
-    jz .step_ready
-    mov cx, 4
-.step_ready:
-    cmp bl, 4
-    jb .axis_move
-
-    test bl, 1
-    jz .row_up
-    add word [pin_vrow], cx
-    jmp .row_done
-.row_up:
-    sub word [pin_vrow], cx
-.row_done:
-    test bl, 2
-    jz .col_left
-    add word [pin_vcol], cx
-    jmp .move
-.col_left:
-    sub word [pin_vcol], cx
-    jmp .move
-
-.axis_move:
-    cmp bl, 0
-    je .row_up2
-    cmp bl, 1
-    je .row_down2
-    cmp bl, 2
-    je .col_left2
-    add word [pin_vcol], cx
-    jmp .move
-
-.row_up2:
-    sub word [pin_vrow], cx
-    jmp .move
-.row_down2:
-    add word [pin_vrow], cx
-    jmp .move
-.col_left2:
-    sub word [pin_vcol], cx
-
-.move:
-    mov ax, [pin_row]
-    add ax, [pin_vrow]
-    mov [pin_row], ax
-    mov ax, [pin_col]
-    add ax, [pin_vcol]
+    inc byte [frame]
+    mov al, [frame]
+    cmp al, 158
+    jb .phase_ok
+    sub al, 158
+    mov [frame], al
+.phase_ok:
+    cmp al, 79
+    jbe .rising
+    mov bl, 157
+    sub bl, al
+    mov al, bl
+.rising:
+    mov ah, 0
+    mov cl, FP_SHIFT
+    shl ax, cl
     mov [pin_col], ax
-
-    cmp word [pin_row], PIN_MIN_ROW << FP_SHIFT
-    jge .row_min_ok
-    mov word [pin_row], PIN_MIN_ROW << FP_SHIFT
-    neg word [pin_vrow]
-.row_min_ok:
-    cmp word [pin_row], PIN_MAX_ROW << FP_SHIFT
-    jle .row_max_ok
-    mov word [pin_row], PIN_MAX_ROW << FP_SHIFT
-    neg word [pin_vrow]
-.row_max_ok:
-    cmp word [pin_col], PIN_MIN_COL << FP_SHIFT
-    jge .col_min_ok
-    mov word [pin_col], PIN_MIN_COL << FP_SHIFT
-    neg word [pin_vcol]
-.col_min_ok:
-    cmp word [pin_col], PIN_MAX_COL << FP_SHIFT
-    jle .done
-    mov word [pin_col], PIN_MAX_COL << FP_SHIFT
-    neg word [pin_vcol]
-.done:
-    ret
-
-; Lightweight 16-bit LCG, return mixed byte in AL.
-next_random:
-    mov ax, [rng_state]
-    mov bx, ax
-    shl ax, 1
-    add ax, bx
-    add ax, 0x3141
-    mov [rng_state], ax
-    mov al, ah
+    mov word [pin_row], PIN_START_ROW << FP_SHIFT
     ret
 
 ; Pin point 0.
@@ -412,7 +302,7 @@ verlet_step:
     sub ax, [old_rows + si]    ; row velocity
     mov [old_rows + si], bx
     add ax, bx
-    add ax, FP_ONE             ; gravity
+    add ax, GRAVITY_FP         ; gravity
     mov [rows + si], ax
 
     mov ax, [cols + si]
@@ -433,26 +323,36 @@ keep_inside_screen:
 .next:
     cmp word [rows + si], 0
     jge .row_low_ok
-    mov word [rows + si], 0
-    mov word [old_rows + si], 0
+    neg word [rows + si]
+    neg word [old_rows + si]
     jmp .col
 .row_low_ok:
     cmp word [rows + si], ROWS_FP
     jb .col
-    mov word [rows + si], (ROWS - 1) << FP_SHIFT
-    mov ax, [rows + si]
+    mov ax, (ROWS - 1) << FP_SHIFT
+    shl ax, 1
+    sub ax, [rows + si]
+    mov [rows + si], ax
+    mov ax, (ROWS - 1) << FP_SHIFT
+    shl ax, 1
+    sub ax, [old_rows + si]
     mov [old_rows + si], ax
 .col:
     cmp word [cols + si], 0
     jge .col_low_ok
-    mov word [cols + si], 0
-    mov word [old_cols + si], 0
+    neg word [cols + si]
+    neg word [old_cols + si]
     jmp .done
 .col_low_ok:
     cmp word [cols + si], COLS_FP
     jb .done
-    mov word [cols + si], (COLS - 1) << FP_SHIFT
-    mov ax, [cols + si]
+    mov ax, (COLS - 1) << FP_SHIFT
+    shl ax, 1
+    sub ax, [cols + si]
+    mov [cols + si], ax
+    mov ax, (COLS - 1) << FP_SHIFT
+    shl ax, 1
+    sub ax, [old_cols + si]
     mov [old_cols + si], ax
 .done:
     add si, 2
@@ -677,10 +577,10 @@ draw_point:
     cmp al, 0
     je .full
 
-    mov ax, 0x1800             ; bytes: 00 18
+    mov ax, 0x0800             ; bytes: 00 08
     or word [es:di], ax
     add di, 2
-    mov ax, 0x0018             ; bytes: 18 00
+    mov ax, 0x0800             ; bytes: 00 08
     or word [es:di], ax
     ret
 .full:
@@ -713,16 +613,12 @@ cell_offset:
     ret
 
 frame    db 0
-render_frame db 0
-play_frame db 0
-next_frame db 0
+render_frame dw 0
+play_frame dw 0
+next_frame dw 0
 frame_offset dw 0
-row_offset db 0
 pin_row  dw PIN_START_ROW << FP_SHIFT
 pin_col  dw START_COL << FP_SHIFT
-pin_vrow dw 0
-pin_vcol dw 0
-rng_state dw 0x4a3d
 draw_word dw 0xffff
 draw_phase db 0
 rows     times POINTS dw 0
@@ -731,6 +627,10 @@ old_rows times POINTS dw 0
 old_cols times POINTS dw 0
 screen_rows times POINTS db 0
 screen_cols times POINTS db 0
+prev_screen_rows times POINTS db 0
+prev_screen_cols times POINTS db 0
+next_screen_rows times POINTS db 0
+next_screen_cols times POINTS db 0
 line_row     db 0
 line_col     db 0
 line_end_row db 0

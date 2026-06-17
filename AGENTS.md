@@ -112,4 +112,4 @@ nasm -w-label-orphan demo.asm -o demo.com -l demo.lst
 
 ## Current State Snapshot
 
-As of this file, the root Processing sketch is the richer reference implementation, while `verlet88/demo.asm` is an early assembly port with a 12-point byte-array chain, simple gravity, boundary clamps, a moving pinned endpoint, an approximate link solver, and green-plane drawing.
+As of this file, the root Processing sketch is the richer reference implementation, while `verlet88/demo.asm` is an early assembly port with a 12-point cell-space chain, simple gravity, boundary handling, a scripted moving pin, an approximate link solver, pre-rendered frame playback, and green-plane drawing.
