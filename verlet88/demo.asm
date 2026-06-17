@@ -612,6 +612,9 @@ cell_offset:
     add di, ax
     ret
 
+%assign num $-$$
+%warning total num
+
 frame    db 0
 render_frame dw 0
 play_frame dw 0
